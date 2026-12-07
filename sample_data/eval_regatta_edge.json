@@ -1,0 +1,56 @@
+{
+  "description": "Offline regatta evaluation cases covering balanced diverse results, single-sector clustering, empty candidates, and zero-relevant labels.",
+  "queries": [
+    {
+      "query_id": "Q-REGATTA-BALANCED-01",
+      "ranked_leg_ids": ["LEG-IB-101", "LEG-OC-201", "LEG-RC-401", "LEG-HP-301", "LEG-IB-102"],
+      "relevance_by_leg": {
+        "LEG-IB-101": 3,
+        "LEG-OC-201": 2,
+        "LEG-RC-401": 2,
+        "LEG-HP-301": 1,
+        "LEG-IB-102": 1
+      },
+      "sector_by_leg": {
+        "LEG-IB-101": "INNER_BAY",
+        "LEG-OC-201": "OUTER_CHANNEL",
+        "LEG-RC-401": "REEF_CORRIDOR",
+        "LEG-HP-301": "HEADLAND_PASS",
+        "LEG-IB-102": "INNER_BAY"
+      },
+      "expected_sector_weights": {
+        "INNER_BAY": 0.30,
+        "OUTER_CHANNEL": 0.25,
+        "HEADLAND_PASS": 0.20,
+        "REEF_CORRIDOR": 0.15,
+        "OPEN_SOUND": 0.10
+      }
+    },
+    {
+      "query_id": "Q-REGATTA-EMPTY-02",
+      "ranked_leg_ids": [],
+      "relevance_by_leg": {},
+      "sector_by_leg": {},
+      "expected_sector_weights": {
+        "INNER_BAY": 0.5,
+        "OUTER_CHANNEL": 0.5
+      }
+    },
+    {
+      "query_id": "Q-REGATTA-ZEROREL-03",
+      "ranked_leg_ids": ["LEG-IB-101", "LEG-OC-201"],
+      "relevance_by_leg": {
+        "LEG-IB-101": 0,
+        "LEG-OC-201": 0
+      },
+      "sector_by_leg": {
+        "LEG-IB-101": "INNER_BAY",
+        "LEG-OC-201": "OUTER_CHANNEL"
+      },
+      "expected_sector_weights": {
+        "INNER_BAY": 0.5,
+        "OUTER_CHANNEL": 0.5
+      }
+    }
+  ]
+}

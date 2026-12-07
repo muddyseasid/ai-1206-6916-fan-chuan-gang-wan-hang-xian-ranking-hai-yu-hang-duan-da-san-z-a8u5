@@ -1,0 +1,38 @@
+{
+  "description": "Gale warning windows with mixed UTC/+08:00 offsets, exact half-open touching boundaries, overlapping advisories, and one inverted malformed window.",
+  "warnings": [
+    {
+      "warning_id": "GALE-HEADLAND-AM",
+      "sector": "HEADLAND_PASS",
+      "gale_start": "2026-12-06T16:00:00+08:00",
+      "gale_end": "2026-12-06T18:00:00+08:00",
+      "peak_gust_knots": 34.0,
+      "severity": "GALE_WARNING"
+    },
+    {
+      "warning_id": "GALE-OPENSOUND-NOON",
+      "sector": "OPEN_SOUND",
+      "gale_start": "2026-12-06T09:30:00Z",
+      "gale_end": "2026-12-06T11:30:00Z",
+      "peak_gust_knots": 36.5,
+      "severity": "STORM_WATCH"
+    },
+    {
+      "warning_id": "GALE-REEF-LEG402",
+      "sector": "REEF_CORRIDOR",
+      "leg_id": "LEG-RC-402",
+      "gale_start": "2026-12-06T10:30:00Z",
+      "gale_end": "2026-12-06T12:30:00Z",
+      "peak_gust_knots": 31.2,
+      "severity": "SQUALL_CELL"
+    },
+    {
+      "warning_id": "GALE-MALFORMED-INV",
+      "sector": "INNER_BAY",
+      "gale_start": "2026-12-06T15:00:00Z",
+      "gale_end": "2026-12-06T14:00:00Z",
+      "peak_gust_knots": 29.0,
+      "severity": "ADVISORY"
+    }
+  ]
+}

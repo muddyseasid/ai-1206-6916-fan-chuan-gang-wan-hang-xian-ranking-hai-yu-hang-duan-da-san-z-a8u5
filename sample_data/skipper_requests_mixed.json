@@ -1,0 +1,41 @@
+{
+  "description": "Mixed skipper training requests containing full-width characters, BOM, colloquial aliases, null sentinels, and an OOD vessel.",
+  "requests": [
+    {
+      "request_id": "REQ-SAIL-20261206-01",
+      "skipper_id": "SKP-4410",
+      "cert_level": "\ufeff沿岸船长\u200b",
+      "vessel_class": "博纳多34",
+      "draft_m": "1.95 m",
+      "max_gust_knots": "26 kts",
+      "crew_count": "5人",
+      "slot_start": "2026-12-06T18:00:00+08:00",
+      "slot_end": "2026-12-06T20:00:00+08:00",
+      "preferred_sectors": ["OUTER_CHANNEL", "INNER_BAY"]
+    },
+    {
+      "request_id": "REQ-SAIL-20261206-02",
+      "skipper_id": "SKP-4411",
+      "cert_level": "N/A",
+      "vessel_class": "ｊ７０龙骨",
+      "draft_m": "-",
+      "max_gust_knots": "未知",
+      "crew_count": null,
+      "slot_start": "2026-12-06T10:00:00Z",
+      "slot_end": "2026-12-06T12:00:00Z",
+      "preferred_sectors": ["INNER_BAY"]
+    },
+    {
+      "request_id": "REQ-SAIL-OOD-03",
+      "skipper_id": "SKP-9902",
+      "cert_level": "未知",
+      "vessel_class": "HYDROFOIL_PROTOTYPE_X",
+      "draft_m": 2.45,
+      "max_gust_knots": 42.0,
+      "crew_count": 2,
+      "slot_start": "2026-12-06T14:00:00Z",
+      "slot_end": "2026-12-06T16:00:00Z",
+      "preferred_sectors": ["OPEN_SOUND"]
+    }
+  ]
+}

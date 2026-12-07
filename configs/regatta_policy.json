@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "author": "harbor_ops_lead",
+  "note": "Initial harbor regatta training ranking policy",
+  "effective_from": "2026-12-06T00:00:00Z",
+  "temperature": 1.15,
+  "ood_energy_threshold": -1.25,
+  "max_safe_gust_knots": 30.0,
+  "max_safe_swell_m": 2.6,
+  "half_life_hours": 4.0,
+  "prime_breeze_boost": 0.18,
+  "min_clearance_knots": 3.0,
+  "sliding_window_size": 3,
+  "max_in_window": 1,
+  "sector_weights": {
+    "INNER_BAY": "0.30",
+    "OUTER_CHANNEL": "0.25",
+    "HEADLAND_PASS": "0.20",
+    "REEF_CORRIDOR": "0.15",
+    "OPEN_SOUND": "0.10"
+  },
+  "known_vessel_classes": [
+    "J70_KEELBOAT",
+    "BENETEAU_34",
+    "FAREAST_28R",
+    "CATAMARAN_40",
+    "LASER_DINGHY",
+    "OPTIMIST_YOUTH"
+  ]
+}

@@ -1,0 +1,17 @@
+services:
+  sail-regatta-rank:
+    build: .
+    container_name: sail-regatta-rank-6916
+    ports:
+      - "19416:8000"
+    environment:
+      SAIL_HOST: "0.0.0.0"
+      SAIL_PORT: "8000"
+      SAIL_DB_PATH: "/tmp/sail_regatta.db"
+      SAIL_CONFIG_DIR: "/app/configs"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 3s

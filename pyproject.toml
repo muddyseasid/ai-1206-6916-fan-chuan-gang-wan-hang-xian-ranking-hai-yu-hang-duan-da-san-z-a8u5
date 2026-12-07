@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sail-regatta-rank"
+version = "0.1.0"
+description = "Harbor sailing training route ranking, sea-sector diversification, and gust-window reranking engine using Python 3.11 standard library only."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
