@@ -77,10 +77,13 @@ VESSEL_ALIAS_TABLE: dict[str, str] = {
 class SkipperRequestError(ValueError):
     """Raised when a sailing request fails mandatory structural validation."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, prepared_context: "PreparedSkipperContext | None" = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        # Resolved context attached for domain layers (e.g. departure-order
+        # issuance) that prefer to render a rejection sheet instead of raising.
+        self.prepared_context = prepared_context
 
 
 @dataclass(frozen=True)

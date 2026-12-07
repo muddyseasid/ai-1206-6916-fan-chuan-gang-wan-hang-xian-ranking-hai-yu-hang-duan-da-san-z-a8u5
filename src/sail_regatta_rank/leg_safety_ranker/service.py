@@ -110,42 +110,48 @@ class LegSafetyRankerService:
         )
         return cleared
 
-    def _compute_raw_logit(self, leg: LegCandidateInput) -> float:
+    def _compute_raw_logit(self, leg: LegCandidateInput, config: RankerCalibrationConfig | None = None) -> float:
+        cfg = config or self._config
         keel_clearance = leg.min_depth_m - leg.vessel_draft_m
         clearance_term = 0.45 * min(keel_clearance, 2.5) if keel_clearance >= 0.4 else -6.0
         cert_term = 0.25 if leg.cert_rank >= leg.min_cert_rank else -3.5
         visibility_term = 0.35 * max(0.0, min(1.0, leg.buoy_visibility))
         return (
             leg.base_logit
-            + self._config.sea_state_weight * leg.sea_state_index
+            + cfg.sea_state_weight * leg.sea_state_index
             + clearance_term
             + cert_term
             + visibility_term
         )
 
     def _assess_ood(
-        self, valid_legs: Sequence[LegCandidateInput], logits: Sequence[float], lse: float
+        self,
+        valid_legs: Sequence[LegCandidateInput],
+        logits: Sequence[float],
+        lse: float,
+        config: RankerCalibrationConfig | None = None,
     ) -> OodAssessment:
+        cfg = config or self._config
         reasons: list[str] = []
         free_energy = -lse if valid_legs else 0.0
 
         if not valid_legs:
             reasons.append("OOD_EMPTY_CANDIDATE_POOL")
         else:
-            if free_energy > self._config.ood_energy_threshold:
+            if free_energy > cfg.ood_energy_threshold:
                 reasons.append("OOD_FREE_ENERGY_EXCEEDED")
             unknown_vessels = sorted(
                 {
                     leg.vessel_class
                     for leg in valid_legs
-                    if leg.vessel_class not in self._config.known_vessel_classes
+                    if leg.vessel_class not in cfg.known_vessel_classes
                 }
             )
             if unknown_vessels:
                 reasons.append("OOD_UNKNOWN_VESSEL")
             max_gust = max(leg.gust_knots for leg in valid_legs)
             max_swell = max(leg.swell_height_m for leg in valid_legs)
-            if max_gust > self._config.max_safe_gust_knots or max_swell > self._config.max_safe_swell_m:
+            if max_gust > cfg.max_safe_gust_knots or max_swell > cfg.max_safe_swell_m:
                 reasons.append("OOD_EXTREME_METEO")
             if all((leg.min_depth_m - leg.vessel_draft_m) < 0.3 for leg in valid_legs):
                 reasons.append("OOD_INSUFFICIENT_UNDERKEEL_CLEARANCE")
@@ -153,13 +159,19 @@ class LegSafetyRankerService:
         return OodAssessment(
             ood_rejected=bool(reasons),
             free_energy=round(free_energy, 8),
-            energy_threshold=self._config.ood_energy_threshold,
+            energy_threshold=cfg.ood_energy_threshold,
             reasons=tuple(reasons),
         )
 
-    def _request_cache_key(self, request_id: str, valid_legs: Sequence[LegCandidateInput]) -> str:
+    def _request_cache_key(
+        self,
+        request_id: str,
+        valid_legs: Sequence[LegCandidateInput],
+        config: RankerCalibrationConfig | None = None,
+    ) -> str:
+        effective = config or self._config
         payload = {
-            "config_hash": self._config.config_hash,
+            "config_hash": effective.config_hash,
             "request_id": request_id,
             "legs": [
                 (
@@ -177,17 +189,24 @@ class LegSafetyRankerService:
             ],
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
-        return f"{self._config.config_hash}:{digest[:24]}"
+        return f"{effective.config_hash}:{digest[:24]}"
 
     def score_request(
         self,
         request_id: str,
         candidates: Sequence[LegCandidateInput],
         use_cache: bool = True,
+        config: RankerCalibrationConfig | None = None,
     ) -> SafetyRankResult:
-        """Score a single skipper request while masking out any padding slots beforehand."""
+        """Score a single skipper request while masking out any padding slots beforehand.
+
+        A request-scoped ``config`` pins the policy version for this order so a
+        concurrent publish/rollback broadcast cannot swap calibration mid-request;
+        when omitted the service's current broadcast config is used.
+        """
+        effective_config = config or self._config
         valid_legs = [leg for leg in candidates if not leg.is_padding]
-        cache_key = self._request_cache_key(request_id, valid_legs)
+        cache_key = self._request_cache_key(request_id, valid_legs, effective_config)
         if use_cache and cache_key in self._cache:
             cached = self._cache[cache_key]
             return SafetyRankResult(
@@ -201,11 +220,11 @@ class LegSafetyRankerService:
             )
 
         if not valid_legs:
-            ood = self._assess_ood(valid_legs, (), 0.0)
+            ood = self._assess_ood(valid_legs, (), 0.0, effective_config)
             result = SafetyRankResult(
                 request_id=request_id,
-                config_hash=self._config.config_hash,
-                policy_version=self._config.policy_version,
+                config_hash=effective_config.config_hash,
+                policy_version=effective_config.policy_version,
                 logsumexp=0.0,
                 ood=ood,
                 ranked_legs=(),
@@ -216,10 +235,10 @@ class LegSafetyRankerService:
             return result
 
         # Each request computes logits, max-shift, logsumexp, and softmax in strict isolation.
-        raw_logits = [self._compute_raw_logit(leg) for leg in valid_legs]
-        lse = stable_logsumexp(raw_logits, temperature=self._config.temperature)
-        probs = stable_softmax(raw_logits, temperature=self._config.temperature)
-        ood = self._assess_ood(valid_legs, raw_logits, lse)
+        raw_logits = [self._compute_raw_logit(leg, effective_config) for leg in valid_legs]
+        lse = stable_logsumexp(raw_logits, temperature=effective_config.temperature)
+        probs = stable_softmax(raw_logits, temperature=effective_config.temperature)
+        ood = self._assess_ood(valid_legs, raw_logits, lse, effective_config)
 
         scored_pairs: list[tuple[LegCandidateInput, float, float, float]] = []
         for leg, logit, prob in zip(valid_legs, raw_logits, probs):
@@ -242,8 +261,8 @@ class LegSafetyRankerService:
 
         result = SafetyRankResult(
             request_id=request_id,
-            config_hash=self._config.config_hash,
-            policy_version=self._config.policy_version,
+            config_hash=effective_config.config_hash,
+            policy_version=effective_config.policy_version,
             logsumexp=round(lse, 8),
             ood=ood,
             ranked_legs=ranked,

@@ -44,3 +44,20 @@
 | `STALE_VERSION_CONFLICT` | `regatta_policy_vault` | 乐观锁期望版本号与当前生效版本不一致 |
 | `EMPTY_CANDIDATES` | `regatta_eval_suite` | 评测请求候选列表为空 |
 | `ZERO_RELEVANT_DOCS` | `regatta_eval_suite` | 评测查询无任何正相关性航段（`IDCG = 0`） |
+| `CREW_QUOTA_INSUFFICIENT` | `departure_order` | 船员数少于船型定额（`KNOWN_VESSEL_DEFAULTS[*].min_crew`），拒绝出单 |
+| `CERT_QUALIFICATION_INSUFFICIENT` | `departure_order` | 船长资质等级低于航段 `min_cert_rank`（含未知资质 `rank=0`），航段不得入选 |
+| `UNDERKEEL_CLEARANCE_INSUFFICIENT` | `departure_order` | 富余水深 `min_depth_m - vessel_draft_m` 低于适用标准（默认 `0.5m`，可由请求/航段/策略配置覆盖） |
+| `NO_ELIGIBLE_LEGS` | `departure_order` | 资质与富余水深闸门后无任何合格航段，出航单拒绝签发 |
+| `DIVERSITY_VACANCY_DECIDED` | `sector_div_mixer` / `departure_order` | 单一海域等场景下系统按滑窗非连屏规则主动留出空位，而非强行补齐导致扎堆 |
+| `WINDOW_CLUSTER_RISK` | `sector_div_mixer` | 某槽位放置该海域航段将违反滑动窗密度约束，该槽位判定为空位 |
+
+## 4. 出航单（Departure Order）契约与防错顺序
+
+精排接口 `SailRegattaOrchestrator.rank_regatta_routes`（HTTP `POST /api/rank/routes` 与 `POST /api/departure-orders`，CLI `rank`）在原有各阶段结果之外返回 `departure_order`（别名 `sailing_order`），作为发给训练队的出航单：
+
+1. **版本钉扎（version pinning）**：请求入口只读取一次不可变 `RegattaPolicySnapshot`，本单的安全精排参数（温度、自由能门限、风浪上限）、阵风衰减参数与海域配额权重全部由该快照构造请求级配置，显式传入 `LegSafetyRankerService.score_request(config=...)` 与 `GustWindowRerankService.rerank(config=...)`；台账、响应顶层、`safety_ranking`、`gust_rerank` 与 `departure_order` 的 `policy_version/config_hash` 必须一致（`version_consistent=true`）。发布/回滚与出单在编排器 `RLock` 临界区串行，策略库连接另有 `RLock` 保护；即使回滚广播在精排中途替换共享下游配置，本单仍使用开单时钉扎的版本。
+2. **船员定额前置校验**：已知船型按 `KNOWN_VESSEL_DEFAULTS` 的 `min_crew` 核对 `prepared.crew_count`；不足时返回 `status=REJECTED`、`rejection_code=CREW_QUOTA_INSUFFICIENT` 的出航单并写入哈希链台账（不进入精排/配额）。未在册船型无船型定额，交由 `OOD_UNKNOWN_VESSEL` 拒识路径处理。
+3. **资格/富余水深闸门先于配额**：大风半开窗剔除之后、`SectorDivMixerService` 配额分配之前，`DepartureOrderService.assess_eligibility` 逐段计算 `under_keel_clearance_m = min_depth_m - draft_m`，核对 `cert_rank >= min_cert_rank` 与 `UKC >= required_clearance_m`。标准解析顺序：请求 `min_under_keel_clearance_m` → 航段 `required_clearance_m/min_under_keel_clearance_m` 与全局标准取大 → `configs/regatta_policy.json:min_under_keel_clearance_m` → 默认 `0.5m`。不合格航段进入 `eligibility.ineligible` 审计列表且**不进入** mixer 候选；`allocate_sector_quotas` 的 `available_counts` 只统计合格池，因此不合格航段不可能先占海域配额再被从出航单上划掉。
+4. **标有富余水深的出航行**：`departure_order.lines`（以及顶层 `final_shortlist`）每行含 `slot_index`、`leg_id/name/sector`、`under_keel_clearance_m`（别名 `ukc_m/clearance_m/depth_margin_m`）、`min_depth_m`、`vessel_draft_m`、`required_clearance_m`、资质与 `cert_ok/clearance_ok`、排序分与排名。
+5. **系统决定留多少空位**：`SectorDivMixerService.mix_routes_with_vacancies` 在 `top_k` 个单上槽位上按 Decimal Hamilton 配额与滑动窗 `[window_size=3, max_in_window=1]` 逐槽贪心；某槽位没有“配额有余且窗内不扎堆”的合格航段时，该槽记为 `VacantSlotRecord(reason_code=WINDOW_CLUSTER_RISK/NO_ELIGIBLE_SUPPLY)` 并继续后续槽位（空位在槽位坐标中充当间隔；单海域 `K=5,W=3,M=1` 时落在槽位 1、4 各补一条，槽 2/3/5 留空）。出航单通过 `vacant_slots`、`vacant_count` 与 `vacancy_decision`（`mode=spacing|stop|relax_budget` 及规则说明）给出系统决定的空位数；默认 `spacing` 不做扎堆强补。旧 `mix_routes` 的足额强补与 `DIVERSITY_RELAXED` 行为保持不变，供既有调用方使用。
+6. **零合格航段**：闸门后合格池为空时出航单 `status=REJECTED, rejection_code=NO_ELIGIBLE_LEGS`，全部不合格记录并入台账 `excluded_legs`，哈希链照常闭合。

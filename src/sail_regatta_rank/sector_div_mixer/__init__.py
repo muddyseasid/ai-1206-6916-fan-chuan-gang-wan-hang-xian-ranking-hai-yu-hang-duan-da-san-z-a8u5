@@ -6,14 +6,24 @@ from .contracts import (
     SectorMixInput,
     SectorMixResult,
     SectorQuotaSpec,
+    VacantSlotRecord,
 )
-from .service import SectorDivMixerService
+from .service import (
+    DIVERSITY_VACANCY_DECIDED,
+    VACANCY_NO_ELIGIBLE_SUPPLY,
+    VACANCY_WINDOW_CLUSTER_RISK,
+    SectorDivMixerService,
+)
 
 __all__ = [
+    "DIVERSITY_VACANCY_DECIDED",
     "DiversifiedLegItem",
     "QuotaAllocationReport",
-    "SectorDivMixerService",
     "SectorMixInput",
     "SectorMixResult",
     "SectorQuotaSpec",
+    "SectorDivMixerService",
+    "VacantSlotRecord",
+    "VACANCY_NO_ELIGIBLE_SUPPLY",
+    "VACANCY_WINDOW_CLUSTER_RISK",
 ]

@@ -4,10 +4,20 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timezone
+import functools
 import json
 from pathlib import Path
+import threading
 from typing import Any, Sequence
 
+from .departure_order import (
+    CREW_QUOTA_INSUFFICIENT,
+    DEFAULT_MIN_UNDER_KEEL_CLEARANCE_M,
+    NO_ELIGIBLE_LEGS,
+    ORDER_OOD_REJECTED,
+    ORDER_REJECTED,
+    DepartureOrderService,
+)
 from .gust_window_rerank import (
     GaleWarningWindow,
     GustRerankCandidate,
@@ -30,9 +40,24 @@ from .regatta_policy_vault import (
 )
 from .sail_rank_ledger import SailRankLedgerService
 from .sector_div_mixer import SectorDivMixerService, SectorMixInput, SectorQuotaSpec
-from .skipper_ctx_prep import SkipperContextPrepService, SkipperRouteRequest
+from .skipper_ctx_prep import (
+    SkipperContextPrepService,
+    SkipperRequestError,
+    SkipperRouteRequest,
+)
 from .sqlite_store import SqliteWalStore
 from .swell_welford_norm import SeaLegTelemetry, SwellWelfordNormService
+
+
+def _synchronized(method):
+    """Serialize order issuance against policy publish/rollback on one orchestrator."""
+
+    @functools.wraps(method)
+    def wrapper(self: "SailRegattaOrchestrator", *args: Any, **kwargs: Any) -> Any:
+        with self._order_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _default_project_root() -> Path:
@@ -51,22 +76,44 @@ class SailRegattaOrchestrator:
         self._config_dir = Path(config_dir) if config_dir else self._project_root / "configs"
         self._db_path = str(db_path)
 
+        # Critical-section lock for one departure order vs. policy rotation. The
+        # per-order policy snapshot is the primary version-pinning mechanism;
+        # this lock additionally keeps the shared SQLite connections and the
+        # mutable downstream config broadcasts from interleaving an order.
+        self._order_lock = threading.RLock()
+
         self.store = SqliteWalStore(self._db_path)
         self.skipper_prep = SkipperContextPrepService()
         self.welford_norm = SwellWelfordNormService()
+
+        seed_policy = self._load_json_if_exists(self._config_dir / "regatta_policy.json") or {}
+        self._seed_policy: dict[str, Any] = seed_policy
+
+        window_size = int(seed_policy.get("sliding_window_size", 3))
+        max_in_window = int(seed_policy.get("max_in_window", 1))
+        self._min_ukc_standard_m = float(
+            seed_policy.get("min_under_keel_clearance_m", DEFAULT_MIN_UNDER_KEEL_CLEARANCE_M)
+        )
+        vacancy_mode = str(seed_policy.get("vacancy_mode", "spacing"))
+
         self.safety_ranker = LegSafetyRankerService()
-        self.sector_mixer = SectorDivMixerService(window_size=3, max_in_window=1)
+        self.sector_mixer = SectorDivMixerService(
+            window_size=window_size, max_in_window=max_in_window
+        )
         self.gust_rerank = GustWindowRerankService()
         self.policy_vault = RegattaPolicyVaultService(self._db_path)
         self.ledger = SailRankLedgerService(self._db_path)
         self.eval_suite = RegattaEvalSuiteService()
+        self.departure_orders = DepartureOrderService(
+            min_under_keel_clearance_m=self._min_ukc_standard_m,
+            vacancy_mode=vacancy_mode,
+        )
 
         # Subscribe downstream caches to policy version/config_hash rotation broadcasts.
         self.policy_vault.register_subscriber("leg_safety_ranker", self.safety_ranker)
         self.policy_vault.register_subscriber("gust_window_rerank", self.gust_rerank)
         self.policy_vault.register_subscriber("sail_rank_ledger", self.ledger)
 
-        seed_policy = self._load_json_if_exists(self._config_dir / "regatta_policy.json")
         active = self.policy_vault.seed_if_empty(seed_policy)
         self._sync_downstream_configs(active)
 
@@ -109,6 +156,28 @@ class SailRegattaOrchestrator:
         self.ledger.close()
         self.store.close()
 
+    def _ranker_config(self, snap: RegattaPolicySnapshot) -> RankerCalibrationConfig:
+        """Build the immutable per-order ranker config pinned to one policy version."""
+        return RankerCalibrationConfig(
+            config_hash=snap.config_hash,
+            policy_version=snap.version,
+            temperature=snap.temperature,
+            ood_energy_threshold=snap.ood_energy_threshold,
+            max_safe_gust_knots=snap.max_safe_gust_knots,
+            max_safe_swell_m=snap.max_safe_swell_m,
+        )
+
+    def _gust_config(self, snap: RegattaPolicySnapshot) -> RegattaTimeDecayConfig:
+        """Build the immutable per-order gust/decay config pinned to one policy version."""
+        return RegattaTimeDecayConfig(
+            config_hash=snap.config_hash,
+            policy_version=snap.version,
+            half_life_hours=snap.half_life_hours,
+            prime_breeze_boost=snap.prime_breeze_boost,
+            max_safe_gust_knots=snap.max_safe_gust_knots,
+        )
+
+    @_synchronized
     def rank_regatta_routes(
         self,
         raw_request: dict[str, Any],
@@ -117,12 +186,97 @@ class SailRegattaOrchestrator:
         top_k: int = 5,
         persist_ledger: bool = True,
     ) -> dict[str, Any]:
-        """Run full 6-stage ranking + gust filtering + sector mixing + ledger persistence."""
+        """Run the refactored fine-ranking pipeline and issue the marked departure order.
+
+        Order of gates (eligibility is always resolved BEFORE quota allocation):
+        crew quota -> Welford features -> safety/OOD ranking (pinned version) ->
+        gale window exclusion (pinned version) -> cert/UKC hard eligibility ->
+        Decimal quota + vacancy-aware sliding-window planning -> ledger.
+        """
+        # Pin ONE immutable policy snapshot for this whole order: ranking
+        # calibration, gust thresholds/decay and sector quota weights all come
+        # from it, so a concurrent rollback cannot mix versions inside one sheet.
         active_policy = self.policy_vault.get_active_policy()
         self._sync_downstream_configs(active_policy)
+        ranker_config = self._ranker_config(active_policy)
+        gust_config = self._gust_config(active_policy)
 
         req_obj = SkipperRouteRequest.from_dict(raw_request)
-        prep = self.skipper_prep.prepare(req_obj)
+        try:
+            prep = self.skipper_prep.prepare(req_obj)
+        except SkipperRequestError as exc:
+            # The prep layer enforces the vessel-type crew quota as a validation
+            # error; the order interface renders it as a structured rejection sheet
+            # (and audits it in the ledger) instead of propagating a 400.
+            if exc.code != CREW_QUOTA_INSUFFICIENT or exc.prepared_context is None:
+                raise
+            prep = exc.prepared_context
+        crew = self.departure_orders.crew_assessment(prep)
+
+        ukc_standard = self.departure_orders.resolve_ukc_standard(raw_request)
+        vacancy_mode = DepartureOrderService.resolve_vacancy_mode(
+            raw_request, self.departure_orders.vacancy_mode
+        )
+        vacancy_policy = raw_request.get("vacancy_policy") if isinstance(raw_request, dict) else None
+        vacancy_kwargs = self._vacancy_kwargs(vacancy_mode, vacancy_policy)
+
+        # Gate 0: crew headcount must meet the vessel-type quota. Refuse the sheet
+        # (structured rejection, audited in the ledger) instead of issuing it.
+        if not crew.quota_met:
+            order = self.departure_orders.build_rejected_order(
+                prepared=prep,
+                crew=crew,
+                snapshot=active_policy,
+                status=ORDER_REJECTED,
+                rejection_code=CREW_QUOTA_INSUFFICIENT,
+                rejection_detail=crew.detail,
+                requested_top_k=top_k,
+                diagnostics=("CREW_QUOTA_INSUFFICIENT",),
+            )
+            ledger_entry = None
+            if persist_ledger:
+                ledger_entry = self.ledger.append_decision(
+                    request_id=prep.request_id,
+                    skipper_id=prep.skipper_id,
+                    config_hash=active_policy.config_hash,
+                    policy_version=active_policy.version,
+                    selected_leg_ids=(),
+                    excluded_legs=[
+                        {
+                            "leg_id": None,
+                            "sector": None,
+                            "reason_code": CREW_QUOTA_INSUFFICIENT,
+                            "warning_ids": [],
+                            "detail": crew.detail,
+                            "crew_count": crew.crew_count,
+                            "required_crew": crew.required_crew,
+                            "vessel_class": crew.vessel_class,
+                        }
+                    ],
+                    ood_rejected=False,
+                    ood_reasons=(),
+                    quota_summary={},
+                )
+            order_dict = order.to_dict()
+            return {
+                "request_id": prep.request_id,
+                "order_id": order.order_id,
+                "order_status": order.status,
+                "order_issued": False,
+                "rejection_code": CREW_QUOTA_INSUFFICIENT,
+                "config_hash": active_policy.config_hash,
+                "policy_version": active_policy.version,
+                "skipper_context": prep.to_dict(),
+                "welford_diagnostics": [],
+                "safety_ranking": None,
+                "gust_rerank": None,
+                "sector_mix": None,
+                "final_shortlist": [],
+                "ood_rejected": False,
+                "departure_order": order_dict,
+                "sailing_order": order_dict,
+                "ledger_entry": ledger_entry.to_dict() if ledger_entry else None,
+            }
 
         raw_legs = list(candidate_legs) if candidate_legs is not None else list(self._default_legs)
         telemetry_items = [SeaLegTelemetry.from_dict(item) for item in raw_legs]
@@ -156,9 +310,21 @@ class SailRegattaOrchestrator:
                 )
             )
 
-        safety_res = self.safety_ranker.score_request(prep.request_id, ranker_inputs)
+        safety_res = self.safety_ranker.score_request(
+            prep.request_id, ranker_inputs, config=ranker_config
+        )
 
         if safety_res.ood.ood_rejected:
+            order = self.departure_orders.build_rejected_order(
+                prepared=prep,
+                crew=crew,
+                snapshot=active_policy,
+                status=ORDER_OOD_REJECTED,
+                rejection_code=ORDER_OOD_REJECTED,
+                rejection_detail="; ".join(safety_res.ood.reasons),
+                requested_top_k=top_k,
+                diagnostics=tuple(safety_res.ood.reasons),
+            )
             ledger_entry = None
             if persist_ledger:
                 ledger_entry = self.ledger.append_decision(
@@ -172,8 +338,13 @@ class SailRegattaOrchestrator:
                     ood_reasons=safety_res.ood.reasons,
                     quota_summary={},
                 )
+            order_dict = order.to_dict()
             return {
                 "request_id": prep.request_id,
+                "order_id": order.order_id,
+                "order_status": order.status,
+                "order_issued": False,
+                "rejection_code": ORDER_OOD_REJECTED,
                 "config_hash": active_policy.config_hash,
                 "policy_version": active_policy.version,
                 "skipper_context": prep.to_dict(),
@@ -183,6 +354,8 @@ class SailRegattaOrchestrator:
                 "sector_mix": None,
                 "final_shortlist": [],
                 "ood_rejected": True,
+                "departure_order": order_dict,
+                "sailing_order": order_dict,
                 "ledger_entry": ledger_entry.to_dict() if ledger_entry else None,
             }
 
@@ -210,7 +383,68 @@ class SailRegattaOrchestrator:
             slot_start=prep.slot_start_utc,
             slot_end=prep.slot_end_utc,
             skipper_max_gust_knots=prep.max_gust_knots,
+            config=gust_config,
         )
+
+        # Hard eligibility gate (certification + under-keel clearance) BEFORE any
+        # quota is allocated: rejected segments never enter the mixer and therefore
+        # can never occupy a sea-area quota slot and be crossed off afterwards.
+        eligibility = self.departure_orders.assess_eligibility(
+            prep, gust_res, raw_by_id, ukc_standard
+        )
+        gate_by_id = eligibility.eligibility_by_id()
+        eligible_gust_legs = [
+            gl for gl in gust_res.reranked_legs if gate_by_id[gl.leg_id].eligible
+        ]
+
+        if eligibility.eligible_count == 0:
+            code, detail = self.departure_orders.no_eligible_rejection(eligibility)
+            order = self.departure_orders.build_rejected_order(
+                prepared=prep,
+                crew=crew,
+                snapshot=active_policy,
+                status=ORDER_REJECTED,
+                rejection_code=code,
+                rejection_detail=detail,
+                requested_top_k=top_k,
+                eligibility=eligibility,
+                diagnostics=(NO_ELIGIBLE_LEGS,),
+            )
+            excluded_dicts = [ex.to_dict() for ex in gust_res.excluded_legs]
+            excluded_dicts.extend(item.to_dict() for item in eligibility.ineligible)
+            ledger_entry = None
+            if persist_ledger:
+                ledger_entry = self.ledger.append_decision(
+                    request_id=prep.request_id,
+                    skipper_id=prep.skipper_id,
+                    config_hash=active_policy.config_hash,
+                    policy_version=active_policy.version,
+                    selected_leg_ids=(),
+                    excluded_legs=excluded_dicts,
+                    ood_rejected=False,
+                    ood_reasons=(),
+                    quota_summary={},
+                )
+            order_dict = order.to_dict()
+            return {
+                "request_id": prep.request_id,
+                "order_id": order.order_id,
+                "order_status": order.status,
+                "order_issued": False,
+                "rejection_code": code,
+                "config_hash": active_policy.config_hash,
+                "policy_version": active_policy.version,
+                "skipper_context": prep.to_dict(),
+                "welford_diagnostics": list(norm_report.diagnostics),
+                "safety_ranking": safety_res.to_dict(),
+                "gust_rerank": gust_res.to_dict(),
+                "sector_mix": None,
+                "final_shortlist": [],
+                "ood_rejected": False,
+                "departure_order": order_dict,
+                "sailing_order": order_dict,
+                "ledger_entry": ledger_entry.to_dict() if ledger_entry else None,
+            }
 
         # Boost preferred sectors slightly before sliding-window diversification.
         pref_set = set(prep.preferred_sectors)
@@ -220,22 +454,51 @@ class SailRegattaOrchestrator:
                 sector=gl.sector,
                 score=gl.reranked_score + (0.05 if gl.sector in pref_set else 0.0),
                 metadata={
+                    **gl.metadata,
                     "decay_weight": gl.decay_weight,
                     "breeze_bonus": gl.breeze_bonus,
                     "forecast_age_hours": gl.forecast_age_hours,
-                    **gl.metadata,
+                    # Mark every candidate with its vessel-specific UKC so the
+                    # issued order can print 富余水深 directly.
+                    "name": gate_by_id[gl.leg_id].name,
+                    "min_depth_m": gate_by_id[gl.leg_id].min_depth_m,
+                    "vessel_draft_m": gate_by_id[gl.leg_id].vessel_draft_m,
+                    "under_keel_clearance_m": round(
+                        gate_by_id[gl.leg_id].under_keel_clearance_m, 3
+                    ),
+                    "ukc_m": round(gate_by_id[gl.leg_id].under_keel_clearance_m, 3),
+                    "required_clearance_m": gate_by_id[gl.leg_id].required_clearance_m,
+                    "min_cert_rank": gate_by_id[gl.leg_id].min_cert_rank,
+                    "cert_rank": gate_by_id[gl.leg_id].cert_rank,
                 },
             )
-            for gl in gust_res.reranked_legs
+            for gl in eligible_gust_legs
         ]
         quota_specs = [
             SectorQuotaSpec.from_raw(sec, weight)
             for sec, weight in sorted(active_policy.sector_weights.items())
         ]
-        mix_res = self.sector_mixer.mix_routes(mix_inputs, quota_specs, top_k=top_k)
+        mix_res = self.sector_mixer.mix_routes_with_vacancies(
+            mix_inputs, quota_specs, top_k, **vacancy_kwargs
+        )
 
-        selected_ids = [item.leg_id for item in mix_res.items]
+        order = self.departure_orders.build_issued_order(
+            prepared=prep,
+            crew=crew,
+            snapshot=active_policy,
+            safety_result=safety_res,
+            gust_result=gust_res,
+            mix_result=mix_res,
+            eligibility=eligibility,
+            vacancy_mode=vacancy_mode,
+            window_size=self.sector_mixer.window_size,
+            max_in_window=self.sector_mixer.max_in_window,
+        )
+        order_dict = order.to_dict()
+
+        selected_ids = [line.leg_id for line in order.lines]
         excluded_dicts = [ex.to_dict() for ex in gust_res.excluded_legs]
+        excluded_dicts.extend(item.to_dict() for item in eligibility.ineligible)
         ledger_entry = None
         if persist_ledger:
             ledger_entry = self.ledger.append_decision(
@@ -252,6 +515,10 @@ class SailRegattaOrchestrator:
 
         return {
             "request_id": prep.request_id,
+            "order_id": order.order_id,
+            "order_status": order.status,
+            "order_issued": order.issued,
+            "rejection_code": order.rejection_code,
             "config_hash": active_policy.config_hash,
             "policy_version": active_policy.version,
             "skipper_context": prep.to_dict(),
@@ -259,10 +526,31 @@ class SailRegattaOrchestrator:
             "safety_ranking": safety_res.to_dict(),
             "gust_rerank": gust_res.to_dict(),
             "sector_mix": mix_res.to_dict(),
-            "final_shortlist": [item.to_dict() for item in mix_res.items],
+            "final_shortlist": [line.to_dict() for line in order.lines],
             "ood_rejected": False,
+            "departure_order": order_dict,
+            "sailing_order": order_dict,
             "ledger_entry": ledger_entry.to_dict() if ledger_entry else None,
         }
+
+    #: Semantic alias for callers that think in terms of issuing the sheet.
+    issue_departure_order = rank_regatta_routes
+
+    @staticmethod
+    def _vacancy_kwargs(
+        vacancy_mode: str, vacancy_policy: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Translate the requested vacancy decision mode into mixer kwargs."""
+        policy = vacancy_policy or {}
+        if vacancy_mode == "stop":
+            return {"stop_on_vacancy": True}
+        if vacancy_mode == "relax_budget":
+            return {
+                "allow_cluster_fill": True,
+                "max_cluster_relaxations": int(policy.get("max_cluster_fills", 1)),
+            }
+        # Default "spacing": never force a clustered fill; gap unsafe slots.
+        return {"allow_cluster_fill": False}
 
     def rank_batch_routes(
         self, batch_payloads: Sequence[dict[str, Any]]
@@ -307,6 +595,7 @@ class SailRegattaOrchestrator:
 
         return self.safety_ranker.score_batch(batch_inputs).to_dict()
 
+    @_synchronized
     def publish_policy(self, payload: dict[str, Any]) -> PolicyMutationReceipt:
         req = PolicyPublishRequest(
             expected_version=int(payload["expected_version"]),
@@ -325,6 +614,7 @@ class SailRegattaOrchestrator:
         self._sync_downstream_configs(receipt.snapshot)
         return receipt
 
+    @_synchronized
     def rollback_policy(self, payload: dict[str, Any]) -> PolicyMutationReceipt:
         req = PolicyRollbackRequest(
             expected_version=int(payload["expected_version"]),

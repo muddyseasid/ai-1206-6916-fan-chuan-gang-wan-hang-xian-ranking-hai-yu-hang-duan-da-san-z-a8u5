@@ -290,7 +290,7 @@ class SkipperContextPrepService:
             if cleaned_sector and cleaned_sector not in sectors:
                 sectors.append(cleaned_sector)
 
-        return PreparedSkipperContext(
+        context = PreparedSkipperContext(
             request_id=request_id,
             skipper_id=skipper_id,
             cert_level=cert_level,
@@ -306,3 +306,17 @@ class SkipperContextPrepService:
             preferred_sectors=tuple(sectors),
             diagnostics=tuple(diags),
         )
+
+        # Mandatory vessel-type crew quota. Only registered fleet classes carry a
+        # quota; an unregistered vessel is rejected downstream by the OOD guard.
+        if vessel_known:
+            required_crew = int(KNOWN_VESSEL_DEFAULTS[vessel_class]["min_crew"])
+            if context.crew_count < required_crew:
+                raise SkipperRequestError(
+                    "CREW_QUOTA_INSUFFICIENT",
+                    f"Crew count {context.crew_count} is below the {vessel_class} "
+                    f"vessel-type quota of {required_crew} crew; departure order refused.",
+                    prepared_context=context,
+                )
+
+        return context

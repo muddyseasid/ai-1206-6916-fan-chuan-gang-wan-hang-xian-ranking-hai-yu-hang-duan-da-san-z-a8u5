@@ -1,0 +1,47 @@
+"""Departure order (出航单) issuance with UKC annotation and crew/eligibility gates."""
+
+from .contracts import (
+    CREW_QUOTA_INSUFFICIENT,
+    CERT_QUALIFICATION_INSUFFICIENT,
+    DEFAULT_MIN_UNDER_KEEL_CLEARANCE_M,
+    NO_ELIGIBLE_LEGS,
+    ORDER_ISSUED,
+    ORDER_OOD_REJECTED,
+    ORDER_REJECTED,
+    UNDERKEEL_CLEARANCE_INSUFFICIENT,
+    VACANCY_MODE_RELAX_BUDGET,
+    VACANCY_MODE_SPACING,
+    VACANCY_MODE_STOP,
+    CrewQuotaAssessment,
+    DepartureOrder,
+    DepartureOrderLine,
+    EligibilityReport,
+    LegEligibility,
+    VacancyDecision,
+    crew_assessment_for,
+    required_crew_for_vessel,
+)
+from .service import DepartureOrderService
+
+__all__ = [
+    "CREW_QUOTA_INSUFFICIENT",
+    "CERT_QUALIFICATION_INSUFFICIENT",
+    "DEFAULT_MIN_UNDER_KEEL_CLEARANCE_M",
+    "DepartureOrder",
+    "DepartureOrderLine",
+    "DepartureOrderService",
+    "EligibilityReport",
+    "LegEligibility",
+    "NO_ELIGIBLE_LEGS",
+    "ORDER_ISSUED",
+    "ORDER_OOD_REJECTED",
+    "ORDER_REJECTED",
+    "UNDERKEEL_CLEARANCE_INSUFFICIENT",
+    "VACANCY_MODE_RELAX_BUDGET",
+    "VACANCY_MODE_SPACING",
+    "VACANCY_MODE_STOP",
+    "CrewQuotaAssessment",
+    "VacancyDecision",
+    "crew_assessment_for",
+    "required_crew_for_vessel",
+]

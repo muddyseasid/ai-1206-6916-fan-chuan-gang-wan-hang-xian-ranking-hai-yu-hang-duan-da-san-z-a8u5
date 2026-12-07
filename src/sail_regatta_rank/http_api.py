@@ -21,6 +21,7 @@ ROUTE_MANIFEST: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/skipper/prepare", "summary": "Clean skipper cert, draft, and UTC window"},
     {"method": "POST", "path": "/api/features/normalize", "summary": "Run single-pass Welford sea-state normalization"},
     {"method": "POST", "path": "/api/rank/routes", "summary": "Run full route safety ranking, gust filtering, and mixing"},
+    {"method": "POST", "path": "/api/departure-orders", "summary": "Issue the marked departure order with per-leg under-keel clearance and vacancy decision"},
     {"method": "POST", "path": "/api/rank/batch", "summary": "Run batch-invariant padded safety scoring"},
     {"method": "GET", "path": "/api/policy/active", "summary": "Inspect active regatta policy snapshot"},
     {"method": "GET", "path": "/api/policy/versions", "summary": "List historical regatta policy versions"},
@@ -130,7 +131,7 @@ def _make_handler(orchestrator: SailRegattaOrchestrator) -> type[BaseHTTPRequest
                     self._send_json(HTTPStatus.OK, report.to_dict())
                     return
 
-                if path == "/api/rank/routes":
+                if path in ("/api/rank/routes", "/api/departure-orders"):
                     req_payload = body.get("request", body)
                     cands = body.get("candidates")
                     warnings = body.get("gale_warnings", [])

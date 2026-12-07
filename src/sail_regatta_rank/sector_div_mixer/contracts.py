@@ -79,6 +79,24 @@ class DiversifiedLegItem:
 
 
 @dataclass(frozen=True)
+class VacantSlotRecord:
+    """A deliberately empty slot on the departure order decided by the diversity planner."""
+
+    slot_index: int
+    reason_code: str
+    detail: str
+    planned_sector: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot_index": self.slot_index,
+            "reason_code": self.reason_code,
+            "detail": self.detail,
+            "planned_sector": self.planned_sector,
+        }
+
+
+@dataclass(frozen=True)
 class SectorMixResult:
     """Output of sector quota allocation and sliding-window non-clustering."""
 
@@ -87,6 +105,8 @@ class SectorMixResult:
     actual_counts: dict[str, int]
     consecutive_violations: int
     diagnostics: tuple[str, ...] = field(default_factory=tuple)
+    requested_slots: int = 0
+    vacant_slots: tuple[VacantSlotRecord, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,4 +115,8 @@ class SectorMixResult:
             "actual_counts": dict(self.actual_counts),
             "consecutive_violations": self.consecutive_violations,
             "diagnostics": list(self.diagnostics),
+            "requested_slots": self.requested_slots,
+            "filled_slots": len(self.items),
+            "vacant_slots": [slot.to_dict() for slot in self.vacant_slots],
+            "vacant_slot_count": len(self.vacant_slots),
         }

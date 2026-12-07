@@ -10,8 +10,10 @@
   "half_life_hours": 4.0,
   "prime_breeze_boost": 0.18,
   "min_clearance_knots": 3.0,
+  "min_under_keel_clearance_m": 0.5,
   "sliding_window_size": 3,
   "max_in_window": 1,
+  "vacancy_mode": "spacing",
   "sector_weights": {
     "INNER_BAY": "0.30",
     "OUTER_CHANNEL": "0.25",

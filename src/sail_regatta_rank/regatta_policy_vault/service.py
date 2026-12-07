@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+import functools
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any
 
 from .contracts import (
@@ -54,6 +56,17 @@ def compute_policy_hash(
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+def _vault_locked(method):
+    """Serialize shared-connection access across threads (RLock, reentrant)."""
+
+    @functools.wraps(method)
+    def wrapper(self: "RegattaPolicyVaultService", *args: Any, **kwargs: Any) -> Any:
+        with self._conn_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class RegattaPolicyVaultService:
     """Manages versioned sea-sector and gust policies with WAL optimistic concurrency control."""
 
@@ -64,33 +77,39 @@ class RegattaPolicyVaultService:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        # Serializes use of the shared connection across ThreadingHTTPServer and
+        # orchestrator worker threads; the RLock stays reentrant because mutation
+        # methods call get_active_policy() internally.
+        self._conn_lock = threading.RLock()
         self._subscribers: dict[str, CacheInvalidationListener] = {}
         self._init_schema()
 
     def _init_schema(self) -> None:
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS policy_versions (
-                version INTEGER PRIMARY KEY,
-                config_hash TEXT NOT NULL UNIQUE,
-                sector_weights_json TEXT NOT NULL,
-                temperature REAL NOT NULL,
-                ood_energy_threshold REAL NOT NULL,
-                max_safe_gust_knots REAL NOT NULL,
-                max_safe_swell_m REAL NOT NULL,
-                half_life_hours REAL NOT NULL,
-                prime_breeze_boost REAL NOT NULL,
-                effective_from TEXT NOT NULL,
-                status TEXT NOT NULL,
-                author TEXT NOT NULL,
-                note TEXT NOT NULL,
-                created_at TEXT NOT NULL
+        with self._conn_lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_versions (
+                    version INTEGER PRIMARY KEY,
+                    config_hash TEXT NOT NULL UNIQUE,
+                    sector_weights_json TEXT NOT NULL,
+                    temperature REAL NOT NULL,
+                    ood_energy_threshold REAL NOT NULL,
+                    max_safe_gust_knots REAL NOT NULL,
+                    max_safe_swell_m REAL NOT NULL,
+                    half_life_hours REAL NOT NULL,
+                    prime_breeze_boost REAL NOT NULL,
+                    effective_from TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
 
     def close(self) -> None:
-        self._conn.close()
+        with self._conn_lock:
+            self._conn.close()
 
     def register_subscriber(self, name: str, listener: CacheInvalidationListener) -> None:
         """Subscribe a downstream module cache to config_hash change broadcasts."""
@@ -151,6 +170,7 @@ class RegattaPolicyVaultService:
             raise ValueError("half_life_hours must be positive")
         return normalized
 
+    @_vault_locked
     def seed_if_empty(self, seed_payload: dict[str, Any] | None = None) -> RegattaPolicySnapshot:
         """Ensure version 1 exists inside an immediate transaction."""
         self._conn.execute("BEGIN IMMEDIATE")
@@ -215,6 +235,7 @@ class RegattaPolicyVaultService:
             self._conn.execute("ROLLBACK")
             raise
 
+    @_vault_locked
     def get_active_policy(self) -> RegattaPolicySnapshot:
         row = self._conn.execute(
             "SELECT * FROM policy_versions WHERE status = 'ACTIVE' ORDER BY version DESC LIMIT 1"
@@ -223,10 +244,12 @@ class RegattaPolicyVaultService:
             return self.seed_if_empty()
         return self._row_to_snapshot(row)
 
+    @_vault_locked
     def list_versions(self) -> list[RegattaPolicySnapshot]:
         rows = self._conn.execute("SELECT * FROM policy_versions ORDER BY version ASC").fetchall()
         return [self._row_to_snapshot(row) for row in rows]
 
+    @_vault_locked
     def publish_policy(self, req: PolicyPublishRequest) -> PolicyMutationReceipt:
         """Atomically validate expected_version under BEGIN IMMEDIATE and publish next version."""
         weights = self._validate_policy_values(
@@ -307,6 +330,7 @@ class RegattaPolicyVaultService:
             invalidated_modules=invalidated,
         )
 
+    @_vault_locked
     def rollback_to(self, req: PolicyRollbackRequest) -> PolicyMutationReceipt:
         """Roll back to a prior target_version by issuing a monotonic new ACTIVE snapshot."""
         self.get_active_policy()

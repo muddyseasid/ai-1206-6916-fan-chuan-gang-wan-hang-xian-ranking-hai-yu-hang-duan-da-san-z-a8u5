@@ -114,9 +114,11 @@ class GustWindowRerankService:
         slot_start_utc: datetime,
         slot_end_utc: datetime,
         skipper_max_gust: float,
+        config: RegattaTimeDecayConfig | None = None,
     ) -> str:
+        effective = config or self._config
         payload = {
-            "config_hash": self._config.config_hash,
+            "config_hash": effective.config_hash,
             "slot_start": slot_start_utc.isoformat(),
             "slot_end": slot_end_utc.isoformat(),
             "skipper_max_gust": round(skipper_max_gust, 4),
@@ -130,7 +132,7 @@ class GustWindowRerankService:
             ],
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
-        return f"{self._config.config_hash}:{digest[:24]}"
+        return f"{effective.config_hash}:{digest[:24]}"
 
     def rerank(
         self,
@@ -140,14 +142,27 @@ class GustWindowRerankService:
         slot_end: str | datetime,
         skipper_max_gust_knots: float = 28.0,
         use_cache: bool = True,
+        config: RegattaTimeDecayConfig | None = None,
     ) -> GustRerankResult:
-        """Exclude legs overlapping [gale_start, gale_end) and apply breeze decay weights."""
+        """Exclude legs overlapping [gale_start, gale_end) and apply breeze decay weights.
+
+        A request-scoped ``config`` pins the policy version for this order so a
+        concurrent rollback cannot change gust caps/decay mid-order.
+        """
+        effective_config = config or self._config
         slot_start_utc = parse_utc_instant(slot_start)
         slot_end_utc = parse_utc_instant(slot_end)
         if slot_end_utc <= slot_start_utc:
             raise ValueError("slot_end must be strictly after slot_start")
 
-        cache_key = self._cache_key(candidates, warnings, slot_start_utc, slot_end_utc, skipper_max_gust_knots)
+        cache_key = self._cache_key(
+            candidates,
+            warnings,
+            slot_start_utc,
+            slot_end_utc,
+            skipper_max_gust_knots,
+            effective_config,
+        )
         if use_cache and cache_key in self._cache:
             cached = self._cache[cache_key]
             return GustRerankResult(
@@ -162,7 +177,7 @@ class GustWindowRerankService:
             )
 
         norm_warnings, warning_conflicts = self._normalize_warnings(warnings)
-        effective_gust_cap = min(skipper_max_gust_knots, self._config.max_safe_gust_knots)
+        effective_gust_cap = min(skipper_max_gust_knots, effective_config.max_safe_gust_knots)
 
         surviving: list[GustRerankedLeg] = []
         excluded: list[ExcludedLegRecord] = []
@@ -213,15 +228,15 @@ class GustWindowRerankService:
             except ValueError:
                 age_hours = 12.0
 
-            half_life = max(0.25, self._config.half_life_hours)
+            half_life = max(0.25, effective_config.half_life_hours)
             decay_weight = math.exp(-math.log(2.0) * (age_hours / half_life))
 
             # Ideal training breeze window provides a modest stability uplift.
-            if self._config.ideal_breeze_low_knots <= cand.gust_knots <= self._config.ideal_breeze_high_knots:
-                breeze_bonus = self._config.prime_breeze_boost
+            if effective_config.ideal_breeze_low_knots <= cand.gust_knots <= effective_config.ideal_breeze_high_knots:
+                breeze_bonus = effective_config.prime_breeze_boost
             else:
                 clearance = effective_gust_cap - cand.gust_knots
-                if clearance < self._config.min_clearance_knots:
+                if clearance < effective_config.min_clearance_knots:
                     breeze_bonus = -0.15
                 else:
                     breeze_bonus = 0.04
@@ -242,8 +257,8 @@ class GustWindowRerankService:
 
         surviving.sort(key=lambda item: (-item.reranked_score, -item.base_safety_score, item.leg_id))
         result = GustRerankResult(
-            config_hash=self._config.config_hash,
-            policy_version=self._config.policy_version,
+            config_hash=effective_config.config_hash,
+            policy_version=effective_config.policy_version,
             slot_start_utc=slot_start_utc,
             slot_end_utc=slot_end_utc,
             reranked_legs=tuple(surviving),
